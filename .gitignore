@@ -1,0 +1,20 @@
+# dependencies / build output
+node_modules/
+dist/
+*.tgz
+
+# local runtime data (must never be committed: trash contains copies of sessions)
+data/
+trash/
+tmp/
+session-toolkit/
+
+# local settings / logs
+settings.json
+*.log
+
+# editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

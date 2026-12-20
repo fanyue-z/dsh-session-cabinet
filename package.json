@@ -1,0 +1,63 @@
+{
+  "name": "dsh-session-cabinet",
+  "version": "0.1.7",
+  "icon": "./icon.svg",
+  "description": "Shiyu (拾语) — session organizer & exporter for the DSH sidebar: hover quick-delete icon; right-click menu to move sessions to a recycle bin (undoable, auto-clean after N days), move them to another workspace, export to Markdown / HTML / PDF / Word / TXT / JSON / long PNG, and batch manage. Trash and retention options live in Settings → Plugins → Shiyu. Running sessions cannot be deleted or moved. | 拾语——会话收纳与导出：在侧栏会话行悬停时提供快速删除图标，并在右键菜单中提供：移入回收站（可撤销、到期自动清理）、移动到其他工作区、导出为 Markdown / HTML / PDF / Word / TXT / JSON / 长图 PNG，以及批量管理。回收站与保留天数在 设置 → 插件 → 拾语 中管理。运行中的会话不能删除或移动。",
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "session",
+    "export",
+    "recycle-bin",
+    "trash"
+  ],
+  "author": "Fanyue",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fanyue-z/dsh-session-cabinet.git"
+  },
+  "homepage": "https://github.com/fanyue-z/dsh-session-cabinet#readme",
+  "bugs": {
+    "url": "https://github.com/fanyue-z/dsh-session-cabinet/issues"
+  },
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "icon.png",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.0.0-rc <5"
+  },
+  "engines": {
+    "node": "^22.15.0 || >=24.0.0"
+  },
+  "scripts": {
+    "test": "node test/run.mjs"
+  }
+}
