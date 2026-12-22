@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Shiyu",
-    "description": "Session organizer & exporter — hover a session row in the sidebar for a quick-delete icon, or right-click it to move it to a recycle bin (undoable; cleaned up after N days), move it to another workspace, or export it as Markdown, HTML, PDF, Word, TXT, JSON or a long PNG image. Batch management is included. Trash list and retention are under Settings → Plugins → Shiyu. Running sessions cannot be deleted or moved; moving a session requires closing it first."
+    "title": "Shiyu · Chat Cabinet",
+    "description": "Session organizer & exporter — hover a session row in the sidebar for a quick-delete icon, or right-click it to move it to the recycle bin (undoable; cleaned up after N days), move it to another workspace, or export it as Markdown, HTML, PDF, Word, TXT, JSON or a long PNG image. Batch management is included. Trash and retention are under Settings → Plugins → Shiyu · Chat Cabinet; a new retention setting applies only to items moved to Trash afterward. Running sessions cannot be deleted or moved; open but idle sessions can be moved directly."
   }
 }

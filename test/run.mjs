@@ -27,7 +27,64 @@ const snapshotsById = new Map()
 function encodeCwd(cwd) { return '--' + cwd.replace(/:/g, '').replace(/[\\/]/g, '-') + '--' }
 function artifactPath(id, cwd) { return path.join(SESSIONS, encodeCwd(cwd), id, 'session.v4.jsonl.zstd') }
 
-function writeSession({ id, cwd, title, parentSession, origin, delegationDepth = 0, text = 'hello world', withImage = false, withTools = false, legacyUser = false }) {
+// Minimal zstd frame-boundary scanner (standard frames produced by zstdCompressSync).
+// Lets tests decode each frame separately like DSH's assertZstdHeaderFrame / readStoredLog.
+function zstdFrameEnd(buf, start) {
+  let off = start
+  if (off + 4 > buf.length) throw new Error('truncated zstd magic')
+  const magic = buf.readUInt32LE(off)
+  if (magic === 0xFD2FB528) {
+    off += 4
+    if (off >= buf.length) throw new Error('truncated zstd descriptor')
+    const d = buf[off++]
+    const fcsFlag = d >> 6, single = (d >> 5) & 1, checksum = (d >> 2) & 1, dictFlag = d & 3
+    if (d & 8) throw new Error('reserved zstd descriptor bit')
+    if (!single) off += 1
+    off += [0, 1, 2, 4][dictFlag]
+    off += fcsFlag === 0 ? (single ? 1 : 0) : [0, 2, 4, 8][fcsFlag]
+    for (;;) {
+      if (off + 3 > buf.length) throw new Error('truncated zstd block header')
+      const bh = buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16)
+      off += 3
+      const last = bh & 1, type = (bh >> 1) & 3, size = bh >>> 3
+      if (type === 3) throw new Error('reserved zstd block type')
+      off += type === 1 ? 1 : size
+      if (off > buf.length) throw new Error('truncated zstd block')
+      if (last) break
+    }
+    if (checksum) off += 4
+    if (off > buf.length) throw new Error('truncated zstd checksum')
+    return off
+  }
+  if ((magic & 0xFFFFFFF0) === 0x184D2A50) {
+    const size = buf.readUInt32LE(off + 4)
+    return off + 8 + size
+  }
+  throw new Error('unknown zstd frame magic at ' + off)
+}
+function zstdFrames(raw) {
+  const out = []
+  for (let off = 0; off < raw.length;) {
+    const end = zstdFrameEnd(raw, off)
+    out.push(raw.subarray(off, end))
+    off = end
+  }
+  return out
+}
+// Decode frame by frame like the real host. Throws if the first frame is not
+// exactly the session header line (the host's assertZstdHeaderFrame contract).
+function decodeHostLog(raw) {
+  const frames = zstdFrames(raw)
+  const first = zstdDecompressSync(frames[0]).toString('utf8')
+  const headerText = first.endsWith('\n') ? first.slice(0, -1) : first
+  const header = JSON.parse(headerText)
+  if (header.type !== 'session' || headerText.includes('\n')) throw new Error('first zstd frame is not a pure header frame')
+  let eventsText = ''
+  for (const f of frames.slice(1)) eventsText += zstdDecompressSync(f).toString('utf8')
+  return { header, eventsText, frames }
+}
+
+function writeSession({ id, cwd, title, parentSession, origin, delegationDepth = 0, text = 'hello world', withImage = false, withTools = false, legacyUser = false, imageMediaType = 'image/png', withDirChange = false }) {
   const createdAt = Date.now() - 3600000
   const header = { type: 'session', version: 4, id, createdAt, cwd, isSeeded: false, delegationDepth }
   if (parentSession) header.parentSession = parentSession
@@ -36,7 +93,7 @@ function writeSession({ id, cwd, title, parentSession, origin, delegationDepth =
   let seq = 0, now = Date.now()
   events.push({ type: 'turn/start', data: { turn: 1 }, seq: seq++, time: now })
   const userContent = [{ type: 'text', text }]
-  if (withImage) userContent.push({ type: 'image', attachment: { attachmentId: ATT_ID, mediaType: 'image/png', width: 1, height: 1, bytes: PNG.length, name: 'dot.png' } })
+  if (withImage) userContent.push({ type: 'image', attachment: { attachmentId: ATT_ID, mediaType: imageMediaType, width: 1, height: 1, bytes: PNG.length, name: 'dot.png' } })
   // Real DSH logs put the user message fields directly on data; the wrapped
   // { message } variant is kept behind legacyUser to test backwards compat.
   const userData = legacyUser
@@ -48,11 +105,15 @@ function writeSession({ id, cwd, title, parentSession, origin, delegationDepth =
     events.push({ type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'demo_tool', arguments: '{"a":1}' }, seq: seq++, time: now })
     events.push({ type: 'tool/result', data: { turn: 1, step: 1, message: { id: 't1', role: 'tool', content: [{ type: 'text', text: 'tool-output-xyz' }], toolCallId: 'c1', isError: false }, meta: null }, seq: seq++, time: now })
   }
+  if (withDirChange) events.push({ type: 'working-directory/change', data: { cwd }, seq: seq++, time: now })
   events.push({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } }, seq: seq++, time: now })
-  const lines = [JSON.stringify(header), ...events.map(e => JSON.stringify(e))].join('\n') + '\n'
   const fp = artifactPath(id, cwd)
   mkdirSync(path.dirname(fp), { recursive: true })
-  writeFileSync(fp, zstdCompressSync(Buffer.from(lines, 'utf8')))
+  // Match DSH's on-disk layout: a pure-header zstd frame followed by an event frame.
+  writeFileSync(fp, Buffer.concat([
+    zstdCompressSync(Buffer.from(JSON.stringify(header) + '\n', 'utf8')),
+    zstdCompressSync(Buffer.from(events.map(e => JSON.stringify(e)).join('\n') + '\n', 'utf8')),
+  ]))
   writeFileSync(path.join(CACHE, id + '.json'), JSON.stringify({ version: 7, record: {
     identity: { formatVersion: 4, createdAt, cwd, isSeeded: false, inheritedEventCount: 0 },
     rows: { title: { ver: 1, seq: 0, val: title }, workingDirectory: { ver: 3, seq: 0, val: cwd }, sessionListMetadata: { val: { lastPromptAt: Date.now() } } },
@@ -96,10 +157,43 @@ async function scanSessions() {
   return out
 }
 await scanSessions()
+const runtimeEvents = []
+const heldLeases = new Set()
+const tracker = { writers: new Map(), openHandles: new Set() }
+function makeWriteHandle(id, opts = {}) {
+  const handle = {
+    id, access: 'write', closed: false,
+    async flush() {
+      runtimeEvents.push('writer-flush:' + id)
+      if (opts.flushError) throw opts.flushError
+    },
+    async close() {
+      runtimeEvents.push('writer-close:' + id)
+      if (opts.closeError) throw opts.closeError
+      if (handle.closed) return
+      handle.closed = true
+      tracker.writers.delete(id)
+      tracker.openHandles.delete(handle)
+      heldLeases.delete(id)
+    },
+  }
+  tracker.writers.set(id, handle)
+  tracker.openHandles.add(handle)
+  heldLeases.add(id)
+  return handle
+}
 const persistence = {
   async list() { return scanSessions() },
   async stat(id) { return (await scanSessions()).find(s => s.header.id === id) },
   locate(header) { return { kind: 'jsonl', path: artifactPath(header.id, header.cwd) } },
+  tracker,
+  // Mirrors JsonlSessionPersistence.acquireLease: an exclusive per-session
+  // lease held for the whole life of a writer (Windows named semaphore, POSIX lock file).
+  async acquireLease(id) {
+    if (heldLeases.has(id)) throw new Error('会话租约已被占用')
+    heldLeases.add(id)
+    return { id, released: false, async release() { if (!this.released) { this.released = true; heldLeases.delete(id) } } }
+  },
 }
 
 function makeWs(id, p, title) {
@@ -136,8 +230,94 @@ const registry = {
   async enqueueOperation(fn) { return fn() },
 }
 const liveSessions = new Map()
-const sessionsSvc = { get(id) { return liveSessions.get(id) }, list() { return [...liveSessions.values()] }, async flush() {} }
-const agentsSvc = { store: new Map() }
+// Realistic host runtime: an open session may be idle (status idle) while its
+// agent loop and writer handle are still alive and must be quiesced/closed.
+const openRuntime = new Map()
+const sessionsSvc = {
+  store: new Map(),
+  get(id) { return liveSessions.get(id) },
+  list() { return [...liveSessions.values()] },
+  async flush(session) {
+    const rec = openRuntime.get(session.id)
+    if (!rec || liveSessions.get(session.id) !== session) throw new Error(`session "${session.id}" is not live in this store`)
+    runtimeEvents.push('service-flush:' + session.id)
+    if (rec.opts.flushError) throw rec.opts.flushError
+    if (rec.writer) await rec.writer.flush()
+    return 1
+  },
+  detachEntered(entry) { return entry.detach() },
+  async enqueueOperation(fn) { return fn() },
+}
+const agentsSvc = {
+  store: new Map(),
+  async detachEntered(entry) {
+    const id = entry.id
+    runtimeEvents.push('agent-detach:' + id)
+    if (agentsSvc.store.get(id) === entry) {
+      agentsSvc.store.delete(id)
+      const rec = openRuntime.get(id)
+      if (rec) { rec.agentDetached = true; if (rec.detached) openRuntime.delete(id) }
+    }
+  },
+}
+function openLive(id, opts = {}) {
+  if (openRuntime.has(id) || heldLeases.has(id)) throw new Error('already open/busy: ' + id)
+  const rec = { id, opts, agentDetached: false, detached: false, disposed: false }
+  const session = { id, header: { id, cwd: snapshotsById.get(id)?.header.cwd }, activeTurn: opts.running || opts.busy ? 1 : undefined }
+  const sessionEntry = {
+    id, session,
+    detach() {
+      if (sessionsSvc.store.get(id) !== sessionEntry) return
+      runtimeEvents.push('session-detach:' + id)
+      sessionsSvc.store.delete(id)
+      liveSessions.delete(id)
+      rec.detached = true
+      if (rec.agentDetached) openRuntime.delete(id)
+    },
+  }
+  const agent = {
+    status: opts.status || (opts.running ? 'running' : 'idle'),
+    busy: opts.busy === true,
+    cancel(cause, cancelOpts) {
+      runtimeEvents.push('agent-cancel:' + id)
+      rec.cancelled = { cause, cancelOpts }
+      if (opts.cancelError) throw opts.cancelError
+    },
+    async whenIdle() {
+      runtimeEvents.push('agent-whenIdle:' + id)
+      if (opts.whenIdleDelayMs) await new Promise(r => setTimeout(r, opts.whenIdleDelayMs))
+      if (opts.whenIdleError) throw opts.whenIdleError
+      agent.status = 'idle'
+    },
+    scope: {
+      async dispose() {
+        runtimeEvents.push('agent-dispose:' + id)
+        if (opts.disposeError) throw opts.disposeError
+        rec.disposed = true
+      },
+    },
+  }
+  rec.agent = agent
+  rec.session = session
+  rec.sessionEntry = sessionEntry
+  rec.agentEntry = { id, agent }
+  sessionsSvc.store.set(id, sessionEntry)
+  liveSessions.set(id, session)
+  agentsSvc.store.set(id, rec.agentEntry)
+  openRuntime.set(id, rec)
+  if (opts.withWriter !== false) rec.writer = makeWriteHandle(id, opts)
+  return rec
+}
+function forceCloseLive(id) {
+  const rec = openRuntime.get(id)
+  if (!rec) return
+  if (rec.writer) { tracker.writers.delete(id); tracker.openHandles.delete(rec.writer); rec.writer.closed = true }
+  heldLeases.delete(id)
+  liveSessions.delete(id)
+  sessionsSvc.store.delete(id)
+  agentsSvc.store.delete(id)
+  openRuntime.delete(id)
+}
 
 const projectionCache = {
   requireTable() {
@@ -248,10 +428,10 @@ r = await call('/settings', { retentionDays: 5, scope: 'recommended' })
 check(r.status === 200 && r.json.result.settings.retentionDays === 5, 'keep retentionDays=5 for trash expiry test')
 
 // ---- active session cannot be trashed ----
-liveSessions.set(ROOT, { id: ROOT, activeTurn: 1 })
+openLive(ROOT, { running: true })
 r = await call('/trash', { sessionIds: [ROOT] })
 check(r.status === 409 && r.json.code === 'session-active', 'active session refused', r.status + ' ' + r.text.slice(0, 160))
-liveSessions.delete(ROOT)
+forceCloseLive(ROOT)
 check(existsSync(artifactPath(ROOT, WORK_A)), 'active refusal leaves session intact')
 
 // ---- trash root (cascades children + snapshots) ----
@@ -337,10 +517,20 @@ check(registry.archivedSessionIds.includes(ROOT_ARCHIVED), 'move kept archived f
 }
 r = await call('/move', { sessionId: ROOT_ARCHIVED, targetWorkspaceId: 'ws-b' })
 check(r.status === 200 && r.json.result.moved === false, 'move to same workspace reports not-moved', r.status + ' ' + r.text.slice(0, 200))
-liveSessions.set(ROOT_ARCHIVED, { id: ROOT_ARCHIVED, activeTurn: undefined })
+openLive(ROOT_ARCHIVED)
 r = await call('/move', { sessionId: ROOT_ARCHIVED, targetWorkspaceId: 'ws-a' })
-check(r.status === 409 && r.json.code === 'session-live', 'live session move refused', r.status + ' ' + r.text.slice(0, 160))
-liveSessions.delete(ROOT_ARCHIVED)
+check(r.status === 200 && r.json.result.moved === true, 'open but idle session move allowed', r.status + ' ' + r.text.slice(0, 200))
+check(wsA.sessionIds.includes(ROOT_ARCHIVED) && !wsB.sessionIds.includes(ROOT_ARCHIVED), 'idle live move updated membership back to ws-a')
+{
+  const order = runtimeEvents.filter(e => e.endsWith(':' + ROOT_ARCHIVED) && !e.startsWith('writer-flush'))
+  check(order.join('|') === ['agent-cancel', 'agent-whenIdle', 'agent-dispose', 'service-flush', 'writer-close', 'session-detach', 'agent-detach'].map(k => k + ':' + ROOT_ARCHIVED).join('|'), 'idle move quiesces, flushes and closes writer before detach', order.join(' > '))
+  check(!openRuntime.has(ROOT_ARCHIVED) && !tracker.openHandles.size && !heldLeases.size, 'idle move leaves no live loop/writer/lease')
+}
+openLive(ROOT_ARCHIVED, { running: true })
+r = await call('/move', { sessionId: ROOT_ARCHIVED, targetWorkspaceId: 'ws-b' })
+check(r.status === 409 && r.json.code === 'session-active', 'running session move refused', r.status + ' ' + r.text.slice(0, 160))
+check(openRuntime.has(ROOT_ARCHIVED) && tracker.writers.has(ROOT_ARCHIVED) && heldLeases.has(ROOT_ARCHIVED) && existsSync(artifactPath(ROOT_ARCHIVED, WORK_A)), 'running refusal leaves runtime/writer/file intact')
+forceCloseLive(ROOT_ARCHIVED)
 r = await call('/move', { sessionId: ROOT_ARCHIVED, targetWorkspaceId: 'ws-zzz' })
 check(r.status === 404, 'move unknown workspace 404', r.status)
 
@@ -358,6 +548,100 @@ check(r.status === 404, 'unknown route 404', r.status)
 writeSession({ id: 'legacy-0000-ffff', cwd: WORK_A, title: '旧版用户消息包装', text: '旧包装里的问题', legacyUser: true })
 r = await call('/export/preview', { sessionId: 'legacy-0000-ffff' })
 check(r.status === 200 && r.json.result.items.length === 2 && r.json.result.items.some(i => i.role === 'user' && i.snippet.includes('旧包装里的问题')), 'legacy user/message wrapper still parsed', r.text.slice(0, 200))
+
+// ---- backend regressions (t4) ----
+// H1: rewritten zstd logs must start with a pure-header frame, followed by a
+// separate event frame; a real working-directory/change must be appended too.
+{
+  let decoded = null
+  try { decoded = decodeHostLog(readFileSync(artifactPath(ROOT_ARCHIVED, WORK_A))) } catch (e) { decoded = { error: e.message } }
+  check(decoded.frames && decoded.frames.length >= 2 && decoded.header.cwd === WORK_A && decoded.eventsText.includes('archived text'), 'moved zstd log has pure header first frame and separate event frame', decoded.error || JSON.stringify({ frames: decoded.frames?.length, cwd: decoded.header?.cwd }))
+}
+const WD_ID = 'wd-sync-0000-aaaa'
+writeSession({ id: WD_ID, cwd: WORK_A, title: '工作目录同步', text: 'wd sync text', withDirChange: true })
+wsA.record.sessionIds.push(WD_ID)
+r = await call('/move', { sessionId: WD_ID, targetWorkspaceId: 'ws-b' })
+{
+  let decoded = null
+  try { decoded = decodeHostLog(readFileSync(artifactPath(WD_ID, WORK_B))) } catch (e) { decoded = { error: e.message } }
+  const events = decoded.eventsText ? decoded.eventsText.trim().split('\n').map(line => JSON.parse(line)) : []
+  const changes = events.filter(e => e.type === 'working-directory/change')
+  check(r.status === 200 && changes.length === 2 && changes[1].data.cwd === WORK_B && changes[1].seq === events.indexOf(changes[1]), 'move appends working-directory/change with correct seq and keeps header-only first frame', r.status + ' ' + (decoded.error || JSON.stringify(changes)))
+}
+
+// H2: partial restore must keep the trash entry and the un-restored copy.
+const RP_ROOT = 'restore-root-1111', RP_CHILD = 'restore-child-2222'
+writeSession({ id: RP_ROOT, cwd: WORK_A, title: '部分恢复 root', text: 'partial root' })
+writeSession({ id: RP_CHILD, cwd: WORK_A, title: '部分恢复 child', parentSession: RP_ROOT, origin: 'subagent', delegationDepth: 1, text: 'partial child' })
+wsA.record.sessionIds.push(RP_ROOT, RP_CHILD)
+r = await call('/trash', { sessionIds: [RP_ROOT] })
+check(r.status === 200 && r.json.result.items[0].sessionCount === 2, 'partial-restore fixture trashed root and child', r.status + ' ' + r.text.slice(0, 200))
+const tidPartial = r.json?.result?.items?.[0]?.id
+const partialDir = path.join(HOME, 'session-toolkit', 'trash', tidPartial)
+const childTargetDir = path.dirname(artifactPath(RP_CHILD, WORK_A))
+mkdirSync(childTargetDir, { recursive: true })
+r = await call('/restore', { trashIds: [tidPartial] })
+let partialMeta = null
+try { partialMeta = JSON.parse(readFileSync(path.join(partialDir, 'meta.json'), 'utf8')) } catch {}
+check(r.status === 200 && r.json.result.restored === 1 && r.json.result.partial === true && r.json.result.warnings.some(w => w.includes('目标位置已存在')), 'partial restore reports restored=1, partial=true and warning', r.text.slice(0, 300))
+check(existsSync(artifactPath(RP_ROOT, WORK_A)) && existsSync(path.join(partialDir, 'sessions', RP_CHILD, 'session.v4.jsonl.zstd')) && partialMeta?.sessions?.length === 1 && partialMeta.sessions[0].id === RP_CHILD && typeof partialMeta.expiresAt === 'number', 'partial restore keeps trash item, remaining meta and unique child copy', JSON.stringify({ meta: partialMeta?.sessions, exists: existsSync(path.join(partialDir, 'sessions', RP_CHILD, 'session.v4.jsonl.zstd')) }))
+rmSync(childTargetDir, { recursive: true, force: true })
+r = await call('/restore', { trashIds: [tidPartial] })
+check(r.status === 200 && r.json.result.restored === 1 && r.json.result.partial === false && r.json.result.warnings.length === 0 && existsSync(artifactPath(RP_CHILD, WORK_A)) && !existsSync(partialDir), 'retry restores remaining child and then removes empty trash item', r.status + ' ' + r.text.slice(0, 300))
+
+// H3: cleanup errors abort the move (no new file, old file/membership intact).
+const ERR_FLUSH = 'err-flush-0000-aa', ERR_CLOSE = 'err-close-0000-bb'
+writeSession({ id: ERR_FLUSH, cwd: WORK_A, title: 'flush 失败', text: 'flush failure' })
+writeSession({ id: ERR_CLOSE, cwd: WORK_A, title: 'close 失败', text: 'close failure' })
+wsA.record.sessionIds.push(ERR_FLUSH, ERR_CLOSE)
+openLive(ERR_FLUSH, { flushError: new Error('flush boom') })
+r = await call('/move', { sessionId: ERR_FLUSH, targetWorkspaceId: 'ws-b' })
+check(r.status === 409 && r.json.code === 'session-teardown-failed' && existsSync(artifactPath(ERR_FLUSH, WORK_A)) && !existsSync(artifactPath(ERR_FLUSH, WORK_B)) && wsA.record.sessionIds.includes(ERR_FLUSH) && !wsB.record.sessionIds.includes(ERR_FLUSH), 'flush failure aborts move before touching file/membership', r.status + ' ' + r.text.slice(0, 260))
+check(!openRuntime.has(ERR_FLUSH) && !tracker.openHandles.size && !heldLeases.has(ERR_FLUSH), 'flush failure still releases scope, writer and both store entries', JSON.stringify({ open: [...openRuntime.keys()], handles: tracker.openHandles.size, leases: [...heldLeases] }))
+openLive(ERR_CLOSE, { closeError: new Error('close boom') })
+r = await call('/move', { sessionId: ERR_CLOSE, targetWorkspaceId: 'ws-b' })
+check(r.status === 409 && r.json.code === 'session-teardown-failed' && existsSync(artifactPath(ERR_CLOSE, WORK_A)) && !existsSync(artifactPath(ERR_CLOSE, WORK_B)) && wsA.record.sessionIds.includes(ERR_CLOSE), 'writer close failure aborts move and keeps old file/membership', r.status + ' ' + r.text.slice(0, 260))
+forceCloseLive(ERR_CLOSE)
+
+// M2: move always takes a host lease (also on win32) and reports busy/unsupported.
+heldLeases.add(ROOT_ARCHIVED)
+r = await call('/move', { sessionId: ROOT_ARCHIVED, targetWorkspaceId: 'ws-b' })
+check(r.status === 409 && r.json.code === 'session-busy' && heldLeases.has(ROOT_ARCHIVED) && existsSync(artifactPath(ROOT_ARCHIVED, WORK_A)) && !existsSync(artifactPath(ROOT_ARCHIVED, WORK_B)), 'external lease holder => session-busy, file untouched', r.status + ' ' + r.text.slice(0, 200))
+heldLeases.delete(ROOT_ARCHIVED)
+{
+  const realAcquire = persistence.acquireLease
+  delete persistence.acquireLease
+  try { r = await call('/move', { sessionId: ROOT_ARCHIVED, targetWorkspaceId: 'ws-b' }) } finally { persistence.acquireLease = realAcquire }
+  check(r.status === 503 && r.json.code === 'lease-unsupported' && existsSync(artifactPath(ROOT_ARCHIVED, WORK_A)), 'backend without acquireLease refuses move (also on win32)', r.status + ' ' + r.text.slice(0, 200))
+}
+
+// L2 / M3: export must whitelist image MIME and drop XML-1.0-illegal characters.
+mkdirSync(path.dirname(attPath), { recursive: true })
+writeFileSync(attPath, PNG)
+const MIME_ID = 'mime-test-0000-aaaa'
+writeSession({ id: MIME_ID, cwd: WORK_A, title: 'MIME 白名单', text: 'mime text', withImage: true, imageMediaType: 'image/png" onerror="alert(1)' })
+r = await call('/export', { sessionId: MIME_ID, format: 'html', includeReasoning: false })
+{
+  const html = r.status === 200 ? Buffer.from(r.json.result.base64, 'base64').toString('utf8') : ''
+  check(r.status === 200 && html.includes('data:image/png;base64,') && !html.includes('onerror'), 'unsafe attachment mediaType falls back to image/png in HTML export', r.status + ' ' + html.slice(0, 120))
+}
+const XML_ID = 'xml-test-0000-bbbb'
+writeSession({ id: XML_ID, cwd: WORK_A, title: 'XML 清洗', text: 'xml-a\u0000b\u0001c\uFFFEend <&> \t tail' })
+r = await call('/export', { sessionId: XML_ID, format: 'docx', includeReasoning: false })
+{
+  const zip = r.status === 200 ? Buffer.from(r.json.result.base64, 'base64').toString('utf8') : ''
+  check(r.status === 200 && zip.includes('xml-abcend &lt;&amp;&gt; \t tail') && !zip.includes('xml-a\u0000b'), 'DOCX strips illegal XML control chars and keeps escaped text/tab', r.status + ' ' + r.text.slice(0, 120))
+}
+
+// L3: if any reference scan is incomplete, purge must keep candidate attachments.
+const SCAN_TRASH = 'scan-trash-0000-aaaa', SCAN_OTHER = 'scan-other-0000-bbbb'
+writeSession({ id: SCAN_TRASH, cwd: WORK_A, title: '待清理附件会话', text: 'scan trash', withImage: true })
+writeSession({ id: SCAN_OTHER, cwd: WORK_A, title: '损坏的引用者', text: 'scan other', withImage: true })
+r = await call('/trash', { sessionIds: [SCAN_TRASH] })
+const tidScan = r.json?.result?.items?.[0]?.id
+writeFileSync(artifactPath(SCAN_OTHER, WORK_A), Buffer.from('not a valid zstd frame'))
+r = await call('/purge', { trashIds: [tidScan] })
+check(r.status === 200 && r.json.result.purged === 1 && r.json.result.removedAttachments === 0 && existsSync(attPath) && r.json.result.warnings.some(w => w.includes('引用扫描不完整')), 'incomplete attachment scan keeps candidate attachments conservatively', r.status + ' ' + r.text.slice(0, 320))
 
 console.log('\nRESULT passed=' + passed + ' failed=' + failed)
 process.exit(failed ? 1 : 0)
