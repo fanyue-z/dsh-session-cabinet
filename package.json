@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-cabinet",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "icon": "./icon.svg",
   "description": "Shiyu · Chat Cabinet (拾语 · 会话匣) — session organizer & exporter for the DSH sidebar: hover a session row for a quick-delete icon; right-click to move it to the recycle bin (undoable; auto-cleaned after N days), move it to another workspace, export it as Markdown / HTML / PDF / Word / TXT / JSON / long PNG, or manage sessions in bulk. Trash and retention live in Settings → Plugins → Shiyu · Chat Cabinet; a new retention setting applies only to items moved to Trash afterward. Running sessions cannot be deleted or moved; open but idle sessions can be moved directly. | 拾语 · 会话匣——DSH 侧栏的会话收纳与导出工具：悬停会话行可快速删除；右键可移入回收站（可撤销、到期自动清理）、移动到其他工作区、导出为 Markdown / HTML / PDF / Word / TXT / JSON / 长图 PNG，或批量管理会话。回收站与保留天数在 设置 → 插件 → 拾语 · 会话匣 中管理；新的保留设置仅对之后移入回收站的条目生效。运行中的会话不能删除或移动；已打开但未运行的会话可以直接移动。",
   "license": "MIT",

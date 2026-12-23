@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）社区插件「拾语 · 会话匣」（英文副名 **Shiyu · Chat Cabinet**，包名 `dsh-session-cabinet`）：在**左侧会话列表**的悬停操作条与右键菜单里提供会话管理能力——悬停快速删除、回收站、移动工作区、多格式导出、批量管理。
 
-> 版本 0.2.0 · 适用于 DSH 0.3.0-rc.4（desktop profile）· 仅 Web 客户端。
+> 版本 0.2.1 · 适用于 DSH 0.3.0-rc.4（desktop profile）· 仅 Web 客户端。
 
 GitHub：<https://github.com/fanyue-z/dsh-session-cabinet> · MIT
 
@@ -40,6 +40,10 @@ GitHub：<https://github.com/fanyue-z/dsh-session-cabinet> · MIT
 | 批量管理… | 打开批量管理弹窗，可按标题或工作区筛选、全选 / 清空选择，并批量移动或移入回收站（先检查、再确认，逐项显示结果）。切换筛选不会丢失已勾选的会话，底部会提示其中有多少个当前未显示。 |
 
 已归档的会话同样可以右键删除或批量删除，无需先取消归档。
+
+### 0.2.1 修复
+
+- **兼容 Node 22**：会话头与事件分批存放在多个 zstd 帧中；Node 22 的 `zstdDecompressSync` 只返回第一帧。插件现在逐帧解码后拼接，修复在 Node 22 下导出预览为空、移动/附件扫描读不到事件的问题（Node 24 行为不变）。测试夹具也改为显式逐帧解码，Node 22 与 Node 24 下全量测试均通过。
 
 ### 0.2.0 优化
 

@@ -71,6 +71,12 @@ function zstdFrames(raw) {
   }
   return out
 }
+// Decompress every frame independently and concatenate the plain bytes.
+// Node 24's zstdDecompressSync already does this for a multi-frame buffer, but
+// Node 22 only returns the first frame, so fixtures/tests must not rely on it.
+function decodeAllFrames(raw) {
+  return Buffer.concat(zstdFrames(raw).map(frame => zstdDecompressSync(frame)))
+}
 // Decode frame by frame like the real host. Throws if the first frame is not
 // exactly the session header line (the host's assertZstdHeaderFrame contract).
 function decodeHostLog(raw) {
@@ -130,10 +136,10 @@ function writeSession({ id, cwd, title, parentSession, origin, delegationDepth =
 }
 
 // Simulate the logs written by old cabinet versions (<= 0.1.7): header and
-// events compressed together as ONE frame. zstdDecompressSync reads it fine,
-// but the host's frame-by-frame listing skips it as corrupt.
+// events compressed together as ONE frame. zstdDecompressSync reads that one
+// frame fine, but the host's frame-by-frame listing skips it as corrupt.
 function makeLegacySingleFrame(fp) {
-  const whole = zstdDecompressSync(readFileSync(fp))
+  const whole = decodeAllFrames(readFileSync(fp))
   writeFileSync(fp, zstdCompressSync(whole))
   return whole
 }
@@ -537,7 +543,7 @@ check(r.status === 200 && r.json.result.moved === true, 'move to ws-b', r.status
 const newPath = artifactPath(ROOT_ARCHIVED, WORK_B)
 check(existsSync(newPath) && !existsSync(artifactPath(ROOT_ARCHIVED, WORK_A)), 'move relocated file to ws-b project dir')
 {
-  const raw = zstdDecompressSync(await fsp.readFile(newPath)).toString('utf8')
+  const raw = decodeAllFrames(await fsp.readFile(newPath)).toString('utf8')
   const header = JSON.parse(raw.split('\n')[0])
   check(header.cwd === WORK_B && header.id === ROOT_ARCHIVED && header.version === 4, 'move rewrote header.cwd and preserved id/version', JSON.stringify(header))
   check(raw.includes('archived text') && raw.split('\n').length >= 4, 'move preserved events')
@@ -692,7 +698,7 @@ r = await call('/sessions', {})
 let healedLegacy = null
 try { healedLegacy = decodeHostLog(readFileSync(fpLegacy)) } catch (e) { healedLegacy = { error: e.message } }
 check(r.status === 200 && r.json.result.sessions.some(s => s.id === LEGACY_HEAL), '/sessions lists legacy session after auto-repair', r.status + ' ' + r.text.slice(0, 220))
-check(!!healedLegacy && healedLegacy.frames.length >= 2 && healedLegacy.header.id === LEGACY_HEAL && healedLegacy.header.cwd === WORK_A && healedLegacy.eventsText.includes('legacy heal body') && zstdDecompressSync(readFileSync(fpLegacy)).equals(legacyPlain), 'repaired log is strict host-valid and decodes byte-identical to legacy payload', JSON.stringify(healedLegacy ? { frames: healedLegacy.frames.length, error: healedLegacy.error } : null))
+check(!!healedLegacy && healedLegacy.frames.length >= 2 && healedLegacy.header.id === LEGACY_HEAL && healedLegacy.header.cwd === WORK_A && healedLegacy.eventsText.includes('legacy heal body') && decodeAllFrames(readFileSync(fpLegacy)).equals(legacyPlain), 'repaired log is strict host-valid and decodes byte-identical to legacy payload', JSON.stringify(healedLegacy ? { frames: healedLegacy.frames.length, error: healedLegacy.error } : null))
 const legacyDirEntries = await fsp.readdir(path.dirname(fpLegacy))
 check(legacyDirEntries.every(n => !n.endsWith('.repair.tmp')), 'repair leaves no temp file behind')
 
@@ -730,7 +736,7 @@ const BROKEN_LEGACY = 'legacy-broken-0000-dddd'
 writeSession({ id: BROKEN_LEGACY, cwd: WORK_A, title: 'Broken legacy', text: 'broken legacy body' })
 wsA.record.sessionIds.push(BROKEN_LEGACY)
 const fpBroken = artifactPath(BROKEN_LEGACY, WORK_A)
-const brokenText = zstdDecompressSync(readFileSync(fpBroken)).toString('utf8').replace('"type":"user/message"', '"type":"user/message" CORRUPT')
+const brokenText = decodeAllFrames(readFileSync(fpBroken)).toString('utf8').replace('"type":"user/message"', '"type":"user/message" CORRUPT')
 check(brokenText.includes('CORRUPT'), 'broken fixture altered successfully')
 writeFileSync(fpBroken, zstdCompressSync(Buffer.from(brokenText, 'utf8')))
 const brokenRaw = readFileSync(fpBroken)
@@ -747,7 +753,7 @@ const legacyTrashId = r.json?.result?.items?.[0]?.id
 const legacyTrashFile = path.join(HOME, 'session-toolkit', 'trash', legacyTrashId, 'sessions', LEGACY_TRASH, 'session.v4.jsonl.zstd')
 let trashFixtureOk = false
 if (legacyTrashId && existsSync(legacyTrashFile)) {
-  const plain = zstdDecompressSync(readFileSync(legacyTrashFile))
+  const plain = decodeAllFrames(readFileSync(legacyTrashFile))
   writeFileSync(legacyTrashFile, zstdCompressSync(plain))
   try { decodeHostLog(readFileSync(legacyTrashFile)); trashFixtureOk = false } catch { trashFixtureOk = true }
 }
@@ -796,6 +802,31 @@ r = await call('/purge', { trashIds: ['../outside-sentinel.txt'] })
 check(r.status === 200 && r.json.result.purged === 0 && existsSync(outsideSentinel), 'purge refuses an item id that escapes the trash root', r.status + ' ' + r.text.slice(0, 220))
 r = await call('/purge', { trashIds: ['tamper-a'] })
 check(r.status === 200 && r.json.result.purged === 0 && existsSync(taSentinel), 'purge ignores metadata whose id does not match its own directory', r.status + ' ' + r.text.slice(0, 220))
+
+// R11: DSH stores the header and each event batch as independent concatenated
+// zstd frames. Node 22's zstdDecompressSync returns only the first frame, so
+// previews/exports/moves must decode every frame themselves.
+const MULTI_FRAME = 'multi-frame-0000-ffff'
+const fpMulti = writeSession({ id: MULTI_FRAME, cwd: WORK_A, title: 'Multi frame', text: 'multi-frame question', withTools: true })
+wsA.record.sessionIds.push(MULTI_FRAME)
+{
+  const decoded = decodeHostLog(readFileSync(fpMulti))
+  const evLines = decoded.eventsText.split('\n').filter(Boolean)
+  const firstBatch = evLines.slice(0, 3).join('\n') + '\n'
+  const secondBatch = evLines.slice(3).join('\n') + '\n'
+  writeFileSync(fpMulti, Buffer.concat([
+    zstdCompressSync(Buffer.from(JSON.stringify(decoded.header) + '\n', 'utf8')),
+    zstdCompressSync(Buffer.from(firstBatch, 'utf8')),
+    zstdCompressSync(Buffer.from(secondBatch, 'utf8')),
+  ]))
+  check(zstdFrames(readFileSync(fpMulti)).length === 3, 'multi-frame fixture has three zstd frames')
+  r = await call('/export/preview', { sessionId: MULTI_FRAME })
+  check(r.status === 200 && r.json.result?.items?.length === 2 && r.json.result?.counts?.toolCalls === 1, 'export preview decodes all concatenated zstd frames', r.status + ' ' + r.text.slice(0, 220))
+  const multiKeys = (r.json.result?.items || []).map(it => it.key)
+  r = await call('/export', { sessionId: MULTI_FRAME, format: 'markdown', keys: multiKeys, includeReasoning: true, includeTools: true })
+  const multiMd = r.status === 200 && r.json.ok ? Buffer.from(r.json.result.base64, 'base64').toString('utf8') : ''
+  check(r.status === 200 && multiMd.includes('multi-frame question') && multiMd.includes('tool-output-xyz'), 'export reads tool result from a later zstd frame', r.status + ' ' + r.text.slice(0, 220))
+}
 
 console.log('\nRESULT passed=' + passed + ' failed=' + failed)
 process.exit(failed ? 1 : 0)
