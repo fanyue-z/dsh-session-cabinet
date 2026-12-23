@@ -76,15 +76,18 @@ function zstdFrames(raw) {
 function decodeHostLog(raw) {
   const frames = zstdFrames(raw)
   const first = zstdDecompressSync(frames[0]).toString('utf8')
-  const headerText = first.endsWith('\n') ? first.slice(0, -1) : first
+  // Same contract as the real host's assertZstdHeaderFrame: the first frame
+  // must end with a single newline and contain no other newline.
+  if (!first.endsWith('\n') || first.indexOf('\n') !== first.length - 1) throw new Error('first zstd frame is not a pure header line')
+  const headerText = first.slice(0, -1)
   const header = JSON.parse(headerText)
-  if (header.type !== 'session' || headerText.includes('\n')) throw new Error('first zstd frame is not a pure header frame')
+  if (header.type !== 'session') throw new Error('first zstd frame is not a session header')
   let eventsText = ''
   for (const f of frames.slice(1)) eventsText += zstdDecompressSync(f).toString('utf8')
   return { header, eventsText, frames }
 }
 
-function writeSession({ id, cwd, title, parentSession, origin, delegationDepth = 0, text = 'hello world', withImage = false, withTools = false, legacyUser = false, imageMediaType = 'image/png', withDirChange = false }) {
+function writeSession({ id, cwd, title, parentSession, origin, delegationDepth = 0, text = 'hello world', withImage = false, withTools = false, legacyUser = false, imageMediaType = 'image/png', withDirChange = false, reasoningOnly = false }) {
   const createdAt = Date.now() - 3600000
   const header = { type: 'session', version: 4, id, createdAt, cwd, isSeeded: false, delegationDepth }
   if (parentSession) header.parentSession = parentSession
@@ -100,7 +103,10 @@ function writeSession({ id, cwd, title, parentSession, origin, delegationDepth =
     ? { message: { id: 'u1', role: 'user', content: userContent }, source: { kind: 'user' } }
     : { id: 'u1', role: 'user', content: userContent, source: { kind: 'user' } }
   events.push({ type: 'user/message', data: userData, seq: seq++, time: now })
-  events.push({ type: 'assistant/message', data: { turn: 1, step: 1, message: { id: 'a1', role: 'assistant', content: [{ type: 'reasoning', text: 'secret-thought' }, { type: 'text', text: 'answer for ' + title }], source: { kind: 'model', provider: 'x', model: 'y' } }, stream: [] }, seq: seq++, time: now })
+  const assistantContent = reasoningOnly
+    ? [{ type: 'reasoning', text: 'secret-thought' }]
+    : [{ type: 'reasoning', text: 'secret-thought' }, { type: 'text', text: 'answer for ' + title }]
+  events.push({ type: 'assistant/message', data: { turn: 1, step: 1, message: { id: 'a1', role: 'assistant', content: assistantContent, source: { kind: 'model', provider: 'x', model: 'y' } }, stream: [] }, seq: seq++, time: now })
   if (withTools) {
     events.push({ type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'demo_tool', arguments: '{"a":1}' }, seq: seq++, time: now })
     events.push({ type: 'tool/result', data: { turn: 1, step: 1, message: { id: 't1', role: 'tool', content: [{ type: 'text', text: 'tool-output-xyz' }], toolCallId: 'c1', isError: false }, meta: null }, seq: seq++, time: now })
@@ -121,6 +127,15 @@ function writeSession({ id, cwd, title, parentSession, origin, delegationDepth =
   mkdirSync(path.join(HOME, 'rewind-snapshots', id), { recursive: true })
   writeFileSync(path.join(HOME, 'rewind-snapshots', id, 'meta.json'), JSON.stringify({ id }))
   return fp
+}
+
+// Simulate the logs written by old cabinet versions (<= 0.1.7): header and
+// events compressed together as ONE frame. zstdDecompressSync reads it fine,
+// but the host's frame-by-frame listing skips it as corrupt.
+function makeLegacySingleFrame(fp) {
+  const whole = zstdDecompressSync(readFileSync(fp))
+  writeFileSync(fp, zstdCompressSync(whole))
+  return whole
 }
 
 const ROOT = 'root-0000-aaaa', CHILD = 'child-0000-bbbb', GRAND = 'grand-0000-cccc'
@@ -147,9 +162,14 @@ async function scanSessions() {
       try { names = await fsp.readdir(dir) } catch { continue }
       const fn = names.find(n => n.startsWith('session.') && n.endsWith('.zstd'))
       if (!fn) continue
-      const raw = zstdDecompressSync(await fsp.readFile(path.join(dir, fn))).toString('utf8')
-      const header = JSON.parse(raw.split('\n')[0])
-      out.push({ header, formatStatus: 'current', revision: 'rev-' + raw.length, eventCount: raw.split('\n').length - 1, sizeBytes: raw.length, location: { kind: 'jsonl', path: path.join(dir, fn) } })
+      const fp = path.join(dir, fn)
+      // Mirror the real host: a log whose first frame is not exactly one
+      // header line is silently skipped by list()/stat().
+      let decoded
+      try { decoded = decodeHostLog(readFileSync(fp)) } catch { continue }
+      const header = decoded.header
+      const raw = JSON.stringify(header) + '\n' + decoded.eventsText
+      out.push({ header, formatStatus: 'current', revision: 'rev-' + raw.length, eventCount: decoded.eventsText.split('\n').length - 1, sizeBytes: Buffer.byteLength(raw), location: { kind: 'jsonl', path: fp } })
     }
   }
   snapshotsById.clear()
@@ -389,6 +409,7 @@ const preview = r.json.result
 const userKey = preview.items.find(i => i.role === 'user').key
 const asstKey = preview.items.find(i => i.role === 'assistant').key
 check(preview.items.find(i => i.role === 'user').images === 1 && preview.items.find(i => i.role === 'assistant').hasReasoning === true, 'preview image/reasoning flags')
+check(preview.items.find(i => i.role === 'assistant').hasText === true, 'preview marks text-bearing assistant as hasText')
 check(preview.items.find(i => i.role === 'user').snippet.includes('第一个问题'), 'preview reads real user/message shape (data.content, no message wrapper)', JSON.stringify(preview.items.find(i => i.role === 'user')))
 
 for (const fmt of ['markdown', 'html', 'txt', 'json', 'docx', 'pdf', 'png']) {
@@ -416,6 +437,20 @@ r = await call('/export', { sessionId: ROOT, format: 'exe' })
 check(r.status === 400, 'unknown format rejected', r.status)
 r = await call('/export', { sessionId: ROOT, format: 'markdown', keys: [] })
 check(r.status === 500 || r.status === 400, 'empty selection rejected', r.status + ' ' + r.text.slice(0, 120))
+
+// Reasoning-only replies: visible in preview, but only exportable with reasoning enabled.
+{
+  const RO = 'reason-0000-ffff'
+  writeSession({ id: RO, cwd: WORK_A, title: '仅思考回复', text: '请分析', reasoningOnly: true })
+  r = await call('/export/preview', { sessionId: RO })
+  const pv = r.json?.result
+  const ro = pv?.items.find(i => i.role === 'assistant')
+  check(r.status === 200 && pv.items.length === 2 && ro && ro.hasReasoning === true && ro.hasText === false && ro.snippet === '（仅思考过程）', 'preview flags reasoning-only reply')
+  r = await call('/export', { sessionId: RO, format: 'markdown', keys: [ro.key] })
+  check(r.status === 500 || r.status === 400, 'reasoning-only reply excluded without reasoning option', r.status)
+  r = await call('/export', { sessionId: RO, format: 'markdown', keys: [ro.key], includeReasoning: true })
+  check(r.status === 200 && Buffer.from(r.json.result.base64, 'base64').toString().includes('secret-thought'), 'reasoning-only reply exports with reasoning option', r.status + ' ' + r.text.slice(0, 120))
+}
 
 // ---- settings ----
 r = await call('/settings', { retentionDays: 5, scope: 'recommended', deleteSnapshots: false })
@@ -642,6 +677,125 @@ const tidScan = r.json?.result?.items?.[0]?.id
 writeFileSync(artifactPath(SCAN_OTHER, WORK_A), Buffer.from('not a valid zstd frame'))
 r = await call('/purge', { trashIds: [tidScan] })
 check(r.status === 200 && r.json.result.purged === 1 && r.json.result.removedAttachments === 0 && existsSync(attPath) && r.json.result.warnings.some(w => w.includes('引用扫描不完整')), 'incomplete attachment scan keeps candidate attachments conservatively', r.status + ' ' + r.text.slice(0, 320))
+
+// R4 (legacy framing): logs written by old cabinet versions hold header and
+// events in ONE zstd frame. The host skips them, so the cabinet must repair
+// them in place on listing without changing a single decoded byte.
+const LEGACY_HEAL = 'legacy-heal-0000-aaaa'
+writeSession({ id: LEGACY_HEAL, cwd: WORK_A, title: 'Legacy heal', text: 'legacy heal body' })
+wsA.record.sessionIds.push(LEGACY_HEAL)
+const fpLegacy = artifactPath(LEGACY_HEAL, WORK_A)
+const legacyPlain = makeLegacySingleFrame(fpLegacy)
+const beforeHealList = (await persistence.list()).map(s => (s?.header ?? s).id)
+check(!beforeHealList.includes(LEGACY_HEAL), 'strict host skips legacy single-frame log before repair')
+r = await call('/sessions', {})
+let healedLegacy = null
+try { healedLegacy = decodeHostLog(readFileSync(fpLegacy)) } catch (e) { healedLegacy = { error: e.message } }
+check(r.status === 200 && r.json.result.sessions.some(s => s.id === LEGACY_HEAL), '/sessions lists legacy session after auto-repair', r.status + ' ' + r.text.slice(0, 220))
+check(!!healedLegacy && healedLegacy.frames.length >= 2 && healedLegacy.header.id === LEGACY_HEAL && healedLegacy.header.cwd === WORK_A && healedLegacy.eventsText.includes('legacy heal body') && zstdDecompressSync(readFileSync(fpLegacy)).equals(legacyPlain), 'repaired log is strict host-valid and decodes byte-identical to legacy payload', JSON.stringify(healedLegacy ? { frames: healedLegacy.frames.length, error: healedLegacy.error } : null))
+const legacyDirEntries = await fsp.readdir(path.dirname(fpLegacy))
+check(legacyDirEntries.every(n => !n.endsWith('.repair.tmp')), 'repair leaves no temp file behind')
+
+// R5: a legacy-framed log is movable again through the normal cabinet path.
+const LEGACY_MOVE = 'legacy-move-0000-bbbb'
+writeSession({ id: LEGACY_MOVE, cwd: WORK_A, title: 'Legacy move', text: 'legacy move body' })
+wsA.record.sessionIds.push(LEGACY_MOVE)
+makeLegacySingleFrame(artifactPath(LEGACY_MOVE, WORK_A))
+r = await call('/move', { sessionId: LEGACY_MOVE, targetWorkspaceId: 'ws-b' })
+let movedLegacy = null
+try { movedLegacy = decodeHostLog(readFileSync(artifactPath(LEGACY_MOVE, WORK_B))) } catch (e) { movedLegacy = { error: e.message } }
+check(r.status === 200 && r.json.result?.moved === true && existsSync(artifactPath(LEGACY_MOVE, WORK_B)) && !existsSync(artifactPath(LEGACY_MOVE, WORK_A)), 'legacy single-frame session can be moved across workspaces', r.status + ' ' + r.text.slice(0, 260))
+check(!!movedLegacy && movedLegacy.frames.length >= 2 && movedLegacy.header.cwd === WORK_B && movedLegacy.eventsText.includes('legacy move body'), 'moved legacy session has valid host framing and original content', JSON.stringify(movedLegacy ? { frames: movedLegacy.frames.length, error: movedLegacy.error } : null))
+
+// R6: while another host holds the write lease, repair must not touch the log;
+// once the lease is released the same scan retries and heals it.
+const LEGACY_BUSY = 'legacy-busy-0000-cccc'
+writeSession({ id: LEGACY_BUSY, cwd: WORK_A, title: 'Legacy busy', text: 'legacy busy body' })
+wsA.record.sessionIds.push(LEGACY_BUSY)
+const fpLegacyBusy = artifactPath(LEGACY_BUSY, WORK_A)
+makeLegacySingleFrame(fpLegacyBusy)
+const legacyBusyRaw = readFileSync(fpLegacyBusy)
+heldLeases.add(LEGACY_BUSY)
+try {
+  r = await call('/sessions', {})
+  check(r.status === 200 && !r.json.result.sessions.some(s => s.id === LEGACY_BUSY) && readFileSync(fpLegacyBusy).equals(legacyBusyRaw), 'leased legacy log is neither listed nor rewritten during repair scan', r.status + ' ' + r.text.slice(0, 200))
+} finally { heldLeases.delete(LEGACY_BUSY) }
+r = await call('/sessions', {})
+let busyHealed = null
+try { busyHealed = decodeHostLog(readFileSync(fpLegacyBusy)) } catch (e) { busyHealed = { error: e.message } }
+check(r.status === 200 && r.json.result.sessions.some(s => s.id === LEGACY_BUSY) && !!busyHealed && busyHealed.frames.length >= 2 && busyHealed.eventsText.includes('legacy busy body'), 'legacy log is healed on a later scan after lease release', r.status + ' ' + (busyHealed?.error || ''))
+
+// R7: a genuinely corrupt legacy-framed log is never rewritten or guessed at.
+const BROKEN_LEGACY = 'legacy-broken-0000-dddd'
+writeSession({ id: BROKEN_LEGACY, cwd: WORK_A, title: 'Broken legacy', text: 'broken legacy body' })
+wsA.record.sessionIds.push(BROKEN_LEGACY)
+const fpBroken = artifactPath(BROKEN_LEGACY, WORK_A)
+const brokenText = zstdDecompressSync(readFileSync(fpBroken)).toString('utf8').replace('"type":"user/message"', '"type":"user/message" CORRUPT')
+check(brokenText.includes('CORRUPT'), 'broken fixture altered successfully')
+writeFileSync(fpBroken, zstdCompressSync(Buffer.from(brokenText, 'utf8')))
+const brokenRaw = readFileSync(fpBroken)
+r = await call('/sessions', {})
+check(r.status === 200 && !r.json.result.sessions.some(s => s.id === BROKEN_LEGACY) && readFileSync(fpBroken).equals(brokenRaw) && r.json.result.sessions.some(s => s.id === LEGACY_HEAL), 'undecodable/invalid legacy log is left byte-for-byte untouched while others list', r.status + ' ' + r.text.slice(0, 220))
+
+// R8: restore from plugin-owned trash repairs an old single-frame log before
+// putting it back, so the restored session is immediately host-visible.
+const LEGACY_TRASH = 'legacy-trash-0000-eeee'
+const fpLegacyTrash = writeSession({ id: LEGACY_TRASH, cwd: WORK_A, title: 'Legacy trash', text: 'legacy trash body' })
+wsA.record.sessionIds.push(LEGACY_TRASH)
+r = await call('/trash', { sessionIds: [LEGACY_TRASH] })
+const legacyTrashId = r.json?.result?.items?.[0]?.id
+const legacyTrashFile = path.join(HOME, 'session-toolkit', 'trash', legacyTrashId, 'sessions', LEGACY_TRASH, 'session.v4.jsonl.zstd')
+let trashFixtureOk = false
+if (legacyTrashId && existsSync(legacyTrashFile)) {
+  const plain = zstdDecompressSync(readFileSync(legacyTrashFile))
+  writeFileSync(legacyTrashFile, zstdCompressSync(plain))
+  try { decodeHostLog(readFileSync(legacyTrashFile)); trashFixtureOk = false } catch { trashFixtureOk = true }
+}
+let restoredLegacy = null
+if (trashFixtureOk) {
+  r = await call('/restore', { trashIds: [legacyTrashId] })
+  try { restoredLegacy = decodeHostLog(readFileSync(fpLegacyTrash)) } catch (e) { restoredLegacy = { error: e.message } }
+} else r = { status: 500, json: {}, text: 'trash fixture not created' }
+check(trashFixtureOk && r.status === 200 && r.json.result?.restored === 1 && r.json.result?.warnings?.length === 0 && existsSync(fpLegacyTrash) && !!restoredLegacy && restoredLegacy.frames.length >= 2 && restoredLegacy.eventsText.includes('legacy trash body'), 'restore repairs legacy-framed log before returning it to the host', r.status + ' ' + r.text.slice(0, 240))
+check(wsA.sessionIds.includes(LEGACY_TRASH) && (await call('/sessions')).json.result.sessions.some(s => s.id === LEGACY_TRASH), 'restored legacy session is attached and listed immediately')
+
+// R9: retention must be an explicit integer in 0..365. Empty/whitespace
+// strings used to coerce to 0 ("never clean up") by accident, and booleans /
+// exponent strings used to slip through Number(); all must now be rejected
+// without changing the stored setting.
+const beforeBadSettings = (await call('/state')).json.result.settings.retentionDays
+const badRetentions = ['', '   ', '1e2', '2.5', '5px', true, null, {}, [], -1, 366, 1.5]
+const badRetentionResults = []
+for (const value of badRetentions) {
+  const bad = await call('/settings', { retentionDays: value })
+  badRetentionResults.push({ value, status: bad.status })
+}
+check(badRetentionResults.every(x => x.status === 400), 'retentionDays rejects empty/non-digit/boolean/out-of-range values', JSON.stringify(badRetentionResults))
+check((await call('/state')).json.result.settings.retentionDays === beforeBadSettings, 'rejected retention values leave the saved setting untouched')
+r = await call('/settings', { retentionDays: '7' })
+check(r.status === 200 && r.json.result.settings.retentionDays === 7, 'retentionDays still accepts a plain digit string', r.status + ' ' + r.text.slice(0, 160))
+r = await call('/settings', { retentionDays: 0 })
+check(r.status === 200 && r.json.result.settings.retentionDays === 0, 'retentionDays=0 (never auto-clean) remains valid', r.status + ' ' + r.text.slice(0, 160))
+
+// R10: trash metadata is untrusted input. An item must be its own directory;
+// a tampered meta.json id must not be listed, and purge/state must never follow
+// a path outside the trash root or into a sibling item.
+const TRASH_ROOT = path.join(HOME, 'session-toolkit', 'trash')
+const outsideSentinel = path.join(HOME, 'session-toolkit', 'outside-sentinel.txt')
+const tamperDir = path.join(TRASH_ROOT, 'tamper-a')
+const taSentinel = path.join(tamperDir, 'keep.txt')
+mkdirSync(tamperDir, { recursive: true })
+mkdirSync(path.join(TRASH_ROOT, 'tamper-b'), { recursive: true })
+writeFileSync(outsideSentinel, 'must stay')
+writeFileSync(taSentinel, 'must stay')
+writeFileSync(path.join(tamperDir, 'meta.json'), JSON.stringify({ schema: 1, id: '../outside-sentinel.txt', title: 'traversal', createdAt: Date.now(), sessions: [], attachments: [] }))
+writeFileSync(path.join(TRASH_ROOT, 'tamper-b', 'meta.json'), JSON.stringify({ schema: 1, id: 'tamper-a', title: 'mismatch', createdAt: Date.now(), sessions: [], attachments: [] }))
+const tamperedState = await call('/state')
+check(tamperedState.status === 200 && !tamperedState.json.result.trash.some(t => t.id === '../outside-sentinel.txt' || t.id === 'tamper-a' || t.id === 'tamper-b'), 'tampered trash metadata is ignored by /state', tamperedState.text.slice(0, 220))
+r = await call('/purge', { trashIds: ['../outside-sentinel.txt'] })
+check(r.status === 200 && r.json.result.purged === 0 && existsSync(outsideSentinel), 'purge refuses an item id that escapes the trash root', r.status + ' ' + r.text.slice(0, 220))
+r = await call('/purge', { trashIds: ['tamper-a'] })
+check(r.status === 200 && r.json.result.purged === 0 && existsSync(taSentinel), 'purge ignores metadata whose id does not match its own directory', r.status + ' ' + r.text.slice(0, 220))
 
 console.log('\nRESULT passed=' + passed + ' failed=' + failed)
 process.exit(failed ? 1 : 0)
