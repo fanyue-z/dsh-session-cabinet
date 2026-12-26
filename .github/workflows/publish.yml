@@ -1,0 +1,46 @@
+name: Publish to npm
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish-npm
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Run test suite
+        run: node test/run.mjs
+
+      - name: Publish new version to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          NAME=$(node -p "require('./package.json').name")
+          VERSION=$(node -p "require('./package.json').version")
+          STATUS=$(node -e "fetch('https://registry.npmjs.org/${NAME}/${VERSION}').then(r=>process.stdout.write(String(r.status)))")
+          if [ "$STATUS" = "200" ]; then
+            echo "${NAME}@${VERSION} is already on npm; nothing to publish."
+            exit 0
+          fi
+          echo "Publishing ${NAME}@${VERSION}"
+          npm publish --access public --provenance
